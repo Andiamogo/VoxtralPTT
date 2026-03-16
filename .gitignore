@@ -1,0 +1,23 @@
+# Swift / SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj/
+xcuserdata/
+
+# Distribution artifacts
+dist/
+
+# macOS
+.DS_Store
+*.dSYM/
+
+# Python (legacy stt/)
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor
+*.swp
+*~
