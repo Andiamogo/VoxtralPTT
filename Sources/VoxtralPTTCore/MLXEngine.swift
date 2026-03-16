@@ -33,6 +33,17 @@ public final class MLXEngine: @unchecked Sendable {
     private var totalSampleCount: Int = 0
     private var tapSampleRate: Double = 48_000  // updated in startCapture
 
+    // MARK: Inference serialization
+    // MLX GPU ops contend when run in parallel — serialize all inference
+    // through a single Task to avoid slowdowns.
+    private struct InferenceJob {
+        let samples: [Float]
+        let format: AVAudioFormat?
+        let index: Int
+    }
+    private var inferenceChannel: AsyncStream<InferenceJob>.Continuation?
+    private var inferenceTask: Task<Void, Never>?
+
     // MARK: Live-chunk state (main thread + chunkLock)
     private var chunkTimer: Timer?
     private let chunkDuration: TimeInterval = 4.0
@@ -128,6 +139,9 @@ public final class MLXEngine: @unchecked Sendable {
         chunkNextIndex = 0
         chunkExpectedTotal = nil
         chunkLock.unlock()
+
+        // Start serialized inference queue
+        startInferenceQueue()
 
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
@@ -232,6 +246,10 @@ public final class MLXEngine: @unchecked Sendable {
         audioEngine = nil
         audioConverter = nil
         isCapturing16k = false
+        inferenceChannel?.finish()
+        inferenceChannel = nil
+        inferenceTask?.cancel()
+        inferenceTask = nil
     }
 
     private func drainCapture() -> ([Float], AVAudioFormat?) {
@@ -255,6 +273,31 @@ public final class MLXEngine: @unchecked Sendable {
         return (samples, format)
     }
 
+    // MARK: - Inference queue
+
+    private func startInferenceQueue() {
+        inferenceTask?.cancel()
+        let stream = AsyncStream<InferenceJob> { continuation in
+            self.inferenceChannel = continuation
+        }
+        inferenceTask = Task.detached(priority: .userInitiated) { [weak self] in
+            for await job in stream {
+                guard let self else { break }
+                do {
+                    let text = try self.transcribeChunk(job.samples, format: job.format, index: job.index)
+                    self.chunkCompleted(index: job.index, text: text)
+                } catch {
+                    logBridge.error("Chunk \(job.index, privacy: .public) failed: \(error, privacy: .public)")
+                    self.chunkCompleted(index: job.index, text: "")
+                }
+            }
+        }
+    }
+
+    private func enqueueChunk(_ samples: [Float], format: AVAudioFormat?, index: Int) {
+        inferenceChannel?.yield(InferenceJob(samples: samples, format: format, index: index))
+    }
+
     // MARK: - Live Chunk (called by timer on main thread)
 
     private func transcribeLiveChunk() {
@@ -275,18 +318,9 @@ public final class MLXEngine: @unchecked Sendable {
         chunkNextIndex += 1
         chunkLock.unlock()
 
-        logBridge.debug("Live chunk \(idx, privacy: .public): \(chunk.count, privacy: .public) samples")
+        logBridge.info("Live chunk \(idx, privacy: .public): \(chunk.count, privacy: .public) samples submitted")
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            do {
-                let text = try self.transcribeChunk(chunk, format: format, index: idx)
-                self.chunkCompleted(index: idx, text: text)
-            } catch {
-                logBridge.error("Live chunk \(idx, privacy: .public) failed: \(error, privacy: .public)")
-                self.chunkCompleted(index: idx, text: "")
-            }
-        }
+        enqueueChunk(chunk, format: format, index: idx)
     }
 
     // MARK: - Transcription (called on STOP)
@@ -307,20 +341,17 @@ public final class MLXEngine: @unchecked Sendable {
 
         // Empty tail (timer fired right before STOP drained everything)
         guard !samples.isEmpty else {
+            inferenceChannel?.finish()
+            inferenceChannel = nil
             chunkCompleted(index: idx, text: "")
             return
         }
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            do {
-                let text = try self.transcribeChunk(samples, format: format, index: idx)
-                self.chunkCompleted(index: idx, text: text)
-            } catch {
-                logBridge.error("Final chunk \(idx, privacy: .public) failed: \(error, privacy: .public)")
-                self.chunkCompleted(index: idx, text: "")
-            }
-        }
+        enqueueChunk(samples, format: format, index: idx)
+        // No more chunks after this — close the stream so the inference task
+        // can finish naturally after processing the tail.
+        inferenceChannel?.finish()
+        inferenceChannel = nil
     }
 
     // MARK: - Chunk transcription
@@ -366,7 +397,9 @@ public final class MLXEngine: @unchecked Sendable {
     private func chunkCompleted(index: Int, text: String) {
         chunkLock.lock()
         chunkResults[index] = text
-        guard let total = chunkExpectedTotal, chunkResults.count == total else {
+        let done = chunkResults.count
+        logBridge.info("Chunk \(index, privacy: .public) completed (\(done, privacy: .public) done, expected: \(self.chunkExpectedTotal.map { String($0) } ?? "?", privacy: .public))")
+        guard let total = chunkExpectedTotal, done == total else {
             chunkLock.unlock()
             return
         }
